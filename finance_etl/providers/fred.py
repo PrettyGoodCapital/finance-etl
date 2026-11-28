@@ -13,6 +13,7 @@ __all__ = (
     "FREDCaptureModel",
     "FREDCredentials",
     "FREDHTTPModel",
+    "FREDObservationsCheckModel",
     "FREDObservationsModel",
 )
 
@@ -283,3 +284,50 @@ class FREDObservationsModel(CallableModel):
         return GenericResult(
             value={**plan, "status": "written", "baseline_date": baseline.isoformat(), **lineage["quality"], "output_writes": writes}
         )
+
+
+class FREDObservationsCheckModel(CallableModel):
+    """Check that each observation in a FRED vintage table has one value on any date.
+
+    Fails when two vintages of a series' observation overlap: a vintage still open, or ending on or after the next one
+    starts. ``fred_as_of`` would return both values for that observation.
+    """
+
+    observations: DatasetDefinition = Field(description="The vintage table, as written by FREDObservationsModel.")
+    max_listed: int = Field(default=20, ge=0, description="Overlapping vintages listed in the result.")
+    explain: bool = False
+
+    @property
+    def context_type(self) -> type[DateContext]:
+        return DateContext
+
+    @property
+    def result_type(self) -> type[GenericResult]:
+        return GenericResult
+
+    @Flow.call
+    def __call__(self, context: DateContext) -> GenericResult:
+        import polars as pl
+
+        plan = {"dataset": self.observations.name, "date": context.date.isoformat()}
+        if self.explain:
+            return GenericResult(value={**plan, "status": "planned"})
+        frame = self.observations.read_frame(context.date)
+        observation = ["series_id", "date"]
+        following = pl.col("valid_from").shift(-1).over(observation)
+        overlaps = (
+            frame.sort(*observation, "valid_from")
+            .with_columns(following.alias("next_valid_from"))
+            .filter(pl.col("next_valid_from").is_not_null() & (pl.col("valid_to").is_null() | (pl.col("valid_to") >= pl.col("next_valid_from"))))
+        )
+        value = {
+            **plan,
+            "row_count": frame.height,
+            "series_count": frame["series_id"].n_unique(),
+            "overlap_count": overlaps.height,
+            "overlaps": overlaps.head(self.max_listed).to_dicts(),
+            "status": "ok" if overlaps.is_empty() else "overlapping",
+        }
+        if overlaps.height:
+            raise RuntimeError(f"FRED observations check {context.date}: {overlaps.height} overlapping vintage(s), first: {value['overlaps'][:3]}")
+        return GenericResult(value=value)

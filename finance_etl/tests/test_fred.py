@@ -9,7 +9,7 @@ from ccflow_etl import DatasetDefinition, LocalFileOutput
 from ccflow_http import HTTPRequestContext, HTTPResult, safe_request_dump
 from pydantic import Field
 
-from finance_etl.providers.fred import FREDCaptureModel, FREDHTTPModel, FREDObservationsModel
+from finance_etl.providers.fred import FREDCaptureModel, FREDHTTPModel, FREDObservationsCheckModel, FREDObservationsModel
 
 
 def test_fred_http_model_adds_json_format_and_redacted_api_key(monkeypatch):
@@ -176,3 +176,33 @@ def test_fred_baseline_splits_long_vintage_histories_into_contiguous_windows(tmp
     assert model(date(2026, 10, 27)).value["observation_count"] == 1
     # Each window ends the day before the next window's first vintage; the last stays open.
     assert http.requests == [("2021-10-11", "2021-10-13"), ("2021-10-14", "2021-10-18"), ("2021-10-19", "9999-12-31")]
+
+
+def test_fred_observations_check_fails_on_overlapping_vintages(tmp_path):
+    import polars as pl
+    import pytest
+
+    output = DatasetDefinition(name="obs", key_template="curated/fred/latest.parquet", store=LocalFileOutput(path=tmp_path))
+    check = FREDObservationsCheckModel(observations=output)
+    rows = {
+        "series_id": ["PAYEMS", "PAYEMS", "UNRATE"],
+        "date": [date(2026, 9, 1)] * 3,
+        "value": [100.0, 101.0, 4.1],
+        "valid_from": [date(2026, 10, 3), date(2026, 11, 7), date(2026, 10, 3)],
+        "valid_to": [date(2026, 11, 6), None, None],
+    }
+    output.write_frame(date(2026, 11, 8), pl.DataFrame(rows))
+
+    assert check(date(2026, 11, 8)).value | {"overlaps": []} == {
+        "dataset": "obs",
+        "date": "2026-11-08",
+        "row_count": 3,
+        "series_count": 2,
+        "overlap_count": 0,
+        "overlaps": [],
+        "status": "ok",
+    }
+    # The baseline row left open after a revision overlaps the revised vintage.
+    output.write_frame(date(2026, 11, 8), pl.DataFrame(rows | {"valid_to": [None, None, None]}), overwrite=True)
+    with pytest.raises(RuntimeError, match="1 overlapping vintage"):
+        check(date(2026, 11, 8))

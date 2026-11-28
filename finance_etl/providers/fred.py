@@ -209,22 +209,24 @@ class FREDObservationsModel(CallableModel):
         return next((day for day in reversed(dates) if self.baseline.exists(day)), None)
 
     @staticmethod
-    def _rows(dataset: DatasetDefinition, value: date) -> list[dict[str, Any]]:
-        rows = []
-        for line in gzip.decompress(dataset.read_bytes(value)).splitlines():
-            capture = json.loads(line)
-            for observation in capture.get("observations") or []:
-                rows.append(
-                    {
-                        "series_id": capture["series_id"],
-                        "date": observation["date"],
-                        "valid_from": observation["realtime_start"],
-                        "valid_to": observation["realtime_end"],
-                        "raw_value": observation["value"],
-                        "captured": value.isoformat(),
-                    }
-                )
-        return rows
+    def _rows(dataset: DatasetDefinition, value: date) -> Any:
+        import polars as pl
+
+        observation = pl.Struct({"date": pl.String, "value": pl.String, "realtime_start": pl.String, "realtime_end": pl.String})
+        captures = pl.read_ndjson(gzip.decompress(dataset.read_bytes(value)), schema={"series_id": pl.String, "observations": pl.List(observation)})
+        return (
+            captures.explode("observations")
+            .drop_nulls("observations")
+            .unnest("observations")
+            .select(
+                "series_id",
+                "date",
+                pl.col("realtime_start").alias("valid_from"),
+                pl.col("realtime_end").alias("valid_to"),
+                pl.col("value").alias("raw_value"),
+                pl.lit(value.isoformat()).alias("captured"),
+            )
+        )
 
     @Flow.call
     def __call__(self, context: DateContext) -> GenericResult:
@@ -238,35 +240,40 @@ class FREDObservationsModel(CallableModel):
         baseline = self._baseline(context.date)
         if baseline is None:
             return GenericResult(value={**plan, "status": "no_baseline"})
-        rows = self._rows(self.baseline, baseline)
+        frames = [self._rows(self.baseline, baseline)]
         captures = [baseline.isoformat()]
         if self.daily is not None:
             for day in self.daily.partitions(baseline + timedelta(days=1), context.date):
                 if self.daily.exists(day):
-                    rows.extend(self._rows(self.daily, day))
+                    frames.append(self._rows(self.daily, day))
                     captures.append(day.isoformat())
-        schema = {
-            "series_id": pl.String,
-            "date": pl.String,
-            "valid_from": pl.String,
-            "valid_to": pl.String,
-            "raw_value": pl.String,
-            "captured": pl.String,
-        }
+        observation = ["series_id", "date"]
         end = pl.col("valid_to").str.to_date()
         frame = (
-            pl.DataFrame(rows, schema=schema)
+            pl.concat(frames)
             .sort("captured")
-            .unique(["series_id", "date", "valid_from"], keep="last", maintain_order=True)
+            .unique([*observation, "valid_from"], keep="last", maintain_order=True)
+            .with_columns(pl.col("valid_from").str.to_date(), pl.when(end == _REALTIME_END).then(None).otherwise(end).alias("valid_to"))
+            .sort(*observation, "valid_from")
+            # FRED reports a vintage that began before a capture's real-time window as starting on the window's first
+            # day, so each daily capture repeats current values with a later start. Consecutive rows with the same value
+            # are one vintage: it starts at the earliest start and ends where the latest capture says it ends.
+            .with_columns(
+                (pl.col("raw_value") != pl.col("raw_value").shift(1)).over(observation).fill_null(True).cum_sum().over(observation).alias("vintage")
+            )
+            .group_by(*observation, "vintage")
+            .agg(pl.col("valid_from").min(), pl.col("raw_value").first(), pl.col("valid_to").sort_by("captured").last())
+            .sort(*observation, "valid_from")
+            # A vintage ends the day before the next one starts, even when no capture saw it close.
+            .with_columns(pl.coalesce((pl.col("valid_from").shift(-1) - pl.duration(days=1)).over(observation), "valid_to").alias("valid_to"))
             .select(
                 "series_id",
                 pl.col("date").str.to_date(),
                 # FRED marks missing values with ".".
                 pl.col("raw_value").replace(".", None).cast(pl.Float64).alias("value"),
-                pl.col("valid_from").str.to_date(),
-                pl.when(end == _REALTIME_END).then(None).otherwise(end).alias("valid_to"),
+                "valid_from",
+                "valid_to",
             )
-            .sort("series_id", "date", "valid_from")
         )
         lineage = {
             "sources": {"baseline": self.baseline.uri(baseline), "daily": captures[1:]},

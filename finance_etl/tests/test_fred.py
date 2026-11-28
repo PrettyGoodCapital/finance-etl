@@ -85,19 +85,61 @@ def test_fred_observations_merge_baseline_and_daily_captures_into_vintages(tmp_p
         dataset.write_bytes(day, gzip.compress(json.dumps(row).encode() + b"\n"))
 
     write(baseline, date(2026, 10, 20), [_observation("2026-09-01", "100", "2026-10-03"), _observation("2026-08-01", ".", "2026-09-05")])
-    # The October release revises September, closing the vintage the baseline saw as current.
-    write(daily, date(2026, 11, 7), [_observation("2026-09-01", "100", "2026-10-03", "2026-11-06"), _observation("2026-09-01", "101", "2026-11-07")])
+    # FRED reports each value from the start of the requested real-time window, so daily captures (a 7-day window) see
+    # vintages that began earlier as starting on the window's first day. The 2026-11-07 release revises September,
+    # closing the vintage the baseline saw as current.
+    write(
+        daily,
+        date(2026, 11, 7),
+        [
+            _observation("2026-08-01", ".", "2026-10-31"),
+            _observation("2026-09-01", "100", "2026-10-31", "2026-11-06"),
+            _observation("2026-09-01", "101", "2026-11-07"),
+        ],
+    )
+    write(
+        daily,
+        date(2026, 11, 8),
+        [
+            _observation("2026-08-01", ".", "2026-11-01"),
+            _observation("2026-09-01", "100", "2026-11-01", "2026-11-06"),
+            _observation("2026-09-01", "101", "2026-11-07"),
+        ],
+    )
 
     result = FREDObservationsModel(baseline=baseline, daily=daily, output=output)(date(2026, 11, 8)).value
     frame = output.read_frame(date(2026, 11, 8))
 
-    assert (result["status"], result["row_count"], result["capture_count"]) == ("written", 3, 2)
+    assert (result["status"], result["row_count"], result["capture_count"]) == ("written", 3, 3)
     assert frame.select("date", "value", "valid_from", "valid_to").rows() == [
         (date(2026, 8, 1), None, date(2026, 9, 5), None),
         (date(2026, 9, 1), 100.0, date(2026, 10, 3), date(2026, 11, 6)),
         (date(2026, 9, 1), 101.0, date(2026, 11, 7), None),
     ]
     assert FREDObservationsModel(baseline=baseline, output=output, overwrite_output=True)(date(2026, 10, 1)).value["status"] == "no_baseline"
+
+
+def test_fred_observations_close_a_vintage_when_the_next_one_starts(tmp_path):
+    store = LocalFileOutput(path=tmp_path)
+    baseline = DatasetDefinition(name="base", key_template="raw/base/{date}.jsonl.gz", store=store, format="jsonl.gz")
+    daily = DatasetDefinition(name="daily", key_template="raw/daily/{date}.jsonl.gz", store=store, format="jsonl.gz")
+    output = DatasetDefinition(name="obs", key_template="curated/fred/latest.parquet", store=store)
+    baseline.write_bytes(
+        date(2026, 10, 20),
+        gzip.compress(json.dumps({"series_id": "PAYEMS", "observations": [_observation("2026-09-01", "100", "2026-10-03")]}).encode()),
+    )
+    # Captures missed the revision's first week, so none reports the old vintage closing.
+    daily.write_bytes(
+        date(2026, 11, 20),
+        gzip.compress(json.dumps({"series_id": "PAYEMS", "observations": [_observation("2026-09-01", "101", "2026-11-13")]}).encode()),
+    )
+
+    FREDObservationsModel(baseline=baseline, daily=daily, output=output)(date(2026, 11, 20))
+
+    assert output.read_frame(date(2026, 11, 20)).select("value", "valid_from", "valid_to").rows() == [
+        (100.0, date(2026, 10, 3), date(2026, 11, 12)),
+        (101.0, date(2026, 11, 13), None),
+    ]
 
 
 def test_fred_capture_surfaces_fred_error_messages(tmp_path):

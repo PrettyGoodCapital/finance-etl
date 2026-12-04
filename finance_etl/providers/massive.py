@@ -284,6 +284,10 @@ class MassiveHTTPModel(HTTPModel):
     api_key_env: str = "MASSIVE_API_KEY"
     api_key: str | None = None
 
+    @property
+    def context_type(self) -> type[MassiveRequestContext]:
+        return MassiveRequestContext
+
     def _api_key(self, context: MassiveRequestContext) -> str | None:
         context_credentials = context.credentials.api_key() if context.credentials else None
         return context.api_key or context_credentials or self.api_key or self.credentials.api_key() or os.environ.get(self.api_key_env)
